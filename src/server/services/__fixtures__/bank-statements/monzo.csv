@@ -1,0 +1,3 @@
+Transaction ID,Date,Time,Type,Name,Category,Amount,Currency,Description,Money Out,Money In
+tx_0001,02/12/2026,09:15:00,Card payment,Acme Coffee,Eating out,-4.50,GBP,ACME COFFEE LONDON,-4.50,
+tx_0002,03/12/2026,10:00:00,Faster payment,Acme Inc,Income,660.00,GBP,ACME INC INVOICE 15,,660.00

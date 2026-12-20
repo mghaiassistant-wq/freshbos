@@ -1,0 +1,10 @@
+Description,,Summary Amt.
+Beginning balance as of 12/01/2026,,"1,000.00"
+Total credits,,"1,250.00"
+Total debits,,"-60.25"
+Ending balance as of 12/31/2026,,"2,189.75"
+
+Date,Description,Amount,Running Bal.
+12/01/2026,Beginning balance as of 12/01/2026,,"1,000.00"
+12/02/2026,"ACME INC DES:DEPOSIT","1,250.00","2,250.00"
+12/03/2026,"NORTHWIND SUPPLIES PURCHASE","-60.25","2,189.75"

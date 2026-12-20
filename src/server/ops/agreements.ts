@@ -1,0 +1,605 @@
+/**
+ * Agreements (#361): the app's API (/api/agreements, Estimates module; see api-permissions.ts) and
+ * the signing page's public API (/api/public/agreements/:token, by each signer's private link,
+ * rate limited per IP). The work is in src/server/agreements/agreements.ts.
+ */
+import { desc, eq, isNull } from "drizzle-orm";
+import { z } from "zod";
+import { agreementSigners, agreements, clients } from "../../db/schema";
+import { isRecord } from "../app-helpers";
+import {
+  AgreementError,
+  auditTrail,
+  contentIntact,
+  countersign,
+  createAgreement,
+  declineAsSigner,
+  deleteAgreement,
+  deleteTemplate,
+  duplicateAgreement,
+  listTemplates,
+  loadEvents,
+  loadSigners,
+  markViewed,
+  pdfFilename,
+  publicAgreement,
+  remindSigners,
+  renderAgreement,
+  renderAgreementPdf,
+  requireAgreement,
+  saveTemplate,
+  sendAgreement,
+  signAsSigner,
+  signedPdf,
+  signerForToken,
+  suggestedSigners,
+  updateAgreement,
+  voidAgreement,
+} from "../agreements/agreements";
+import type { Actor, AgreementDeps, AgreementInput, AgreementRow } from "../agreements/agreements";
+import { readAgreementImage } from "../agreements/agreement-images";
+import { richTextFileIds } from "../../shared/rich-text";
+import { assertFileAllowed } from "./domain-files";
+import { publicRateLimit } from "./public-shared";
+import type { BinaryResult } from "./public";
+import { canSeeClient } from "./record-scope";
+import { emailLinkBase } from "./session";
+import { sessionOf } from "./domain-shared";
+import { defineOp, OpError } from "./types";
+import type { OpContext } from "./types";
+
+function deps(ctx: OpContext): AgreementDeps {
+  return {
+    db: ctx.db,
+    sqlite: ctx.sqlite,
+    storage: ctx.storage,
+    recordEvent: ctx.services.recordEvent,
+    linkBase: emailLinkBase(ctx.env, ctx.request, false),
+  };
+}
+
+function actor(ctx: OpContext): Actor {
+  const auth = sessionOf(ctx);
+  return {
+    userSourceId: auth.userSourceId,
+    name: auth.member.fullName || auth.member.email,
+    email: auth.member.email,
+  };
+}
+
+function req(ctx: OpContext) {
+  return { ip: ctx.request.clientIp || null, userAgent: ctx.request.userAgent };
+}
+
+/** Runs agreement work, turning its errors into API errors. */
+async function run<T>(fn: () => T | Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof AgreementError)
+      throw new OpError(err.status, err.message, err.code ? { code: err.code } : undefined);
+    throw err;
+  }
+}
+
+/** An agreement the member may see (members who see only some clients see only theirs). */
+function visible(ctx: OpContext, sourceId: string): AgreementRow {
+  const row = (() => {
+    try {
+      return requireAgreement(ctx.db, sourceId);
+    } catch {
+      throw new OpError(404, "Agreement not found");
+    }
+  })();
+  if (row.clientSourceId && !canSeeClient(ctx, row.clientSourceId))
+    throw new OpError(404, "Agreement not found");
+  return row;
+}
+
+const Id = z.string().min(1).max(200);
+const SignerSchema = z.object({
+  name: z.unknown().optional(),
+  email: z.unknown().optional(),
+  clientContactSourceId: z.unknown().optional(),
+});
+export const AgreementBody = z
+  .object({
+    title: z.unknown().optional(),
+    bodyHtml: z.unknown().optional(),
+    templateSourceId: z.unknown().optional(),
+    clientSourceId: z.unknown().optional(),
+    projectSourceId: z.unknown().optional(),
+    estimateSourceId: z.unknown().optional(),
+    recurringProfileSourceId: z.unknown().optional(),
+    invoiceSourceId: z.unknown().optional(),
+    onSignedSendInvoice: z.unknown().optional(),
+    onSignedActivateRecurring: z.unknown().optional(),
+    amount: z.unknown().optional(),
+    currencyCode: z.unknown().optional(),
+    effectiveDate: z.unknown().optional(),
+    expiresOn: z.unknown().optional(),
+    signingOrder: z.unknown().optional(),
+    requiresCountersign: z.unknown().optional(),
+    reminderDays: z.unknown().optional(),
+    language: z.unknown().optional(),
+    signers: z.array(SignerSchema).max(10).optional(),
+  })
+  .strip();
+
+/** The body as the service reads it: only the keys that were sent. */
+function input(body: z.infer<typeof AgreementBody>): AgreementInput {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(body)) if (v !== undefined) out[k] = v;
+  return out as AgreementInput;
+}
+
+/** An agreement for the app: its fields, signers (no links), and whether its text is intact. */
+async function detail(ctx: OpContext, row: AgreementRow) {
+  const signers = loadSigners(ctx.db, row.sourceId).map((s) => ({
+    sourceId: s.sourceId,
+    position: s.position,
+    name: s.name,
+    email: s.email,
+    clientContactSourceId: s.clientContactSourceId,
+    status: s.status,
+    signedAt: s.signedAt,
+    viewedAt: s.viewedAt,
+    sentAt: s.sentAt,
+    remindedAt: s.remindedAt,
+    reminderCount: s.reminderCount,
+    declineReason: s.declineReason,
+    signature: isRecord(s.signatureJson)
+      ? {
+          type: s.signatureJson.type,
+          text: s.signatureJson.text,
+          image: s.signatureJson.image ?? null,
+        }
+      : null,
+    ip: s.ip,
+    userAgent: s.userAgent,
+  }));
+  const preview = row.status === "draft" ? renderAgreement(ctx.db, row) : null;
+  const client = row.clientSourceId
+    ? ctx.db.select().from(clients).where(eq(clients.sourceId, row.clientSourceId)).get()
+    : undefined;
+  return {
+    ...row,
+    clientName: client
+      ? client.organization ||
+        [client.firstName, client.lastName].filter(Boolean).join(" ") ||
+        client.email
+      : null,
+    signers,
+    intact: await contentIntact(ctx, row),
+    preview: preview
+      ? { title: preview.title, html: preview.html, empty: preview.empty, unknown: preview.unknown }
+      : null,
+    events: loadEvents(ctx.db, row.sourceId),
+    trail: auditTrail(ctx.db, row),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The app
+// ---------------------------------------------------------------------------
+
+export const ListInput = z.object({
+  status: z.string().max(40).optional(),
+  clientSourceId: z.string().max(200).optional(),
+  // The agreements linked to a record, for the links back from its page.
+  estimateSourceId: z.string().max(200).optional(),
+  invoiceSourceId: z.string().max(200).optional(),
+  recurringProfileSourceId: z.string().max(200).optional(),
+  projectSourceId: z.string().max(200).optional(),
+});
+
+/**
+ * GET /api/agreements: every agreement, newest first, with its signers' progress. Filters:
+ * ?status=, ?clientSourceId=, and the linked record (?estimateSourceId=, ?invoiceSourceId=,
+ * ?recurringProfileSourceId=, ?projectSourceId=).
+ */
+export const list = defineOp({
+  access: "session",
+  input: ListInput,
+  run: (ctx, filters) => {
+    const { status, clientSourceId } = filters;
+    const linkKeys = [
+      "estimateSourceId",
+      "invoiceSourceId",
+      "recurringProfileSourceId",
+      "projectSourceId",
+    ] as const;
+    const rows = ctx.db
+      .select()
+      .from(agreements)
+      .where(isNull(agreements.deletedAt))
+      .orderBy(desc(agreements.createdAt))
+      .all()
+      .filter(
+        (r) =>
+          (!status || r.status === status) &&
+          (!clientSourceId || r.clientSourceId === clientSourceId) &&
+          linkKeys.every((k) => !filters[k] || r[k] === filters[k]) &&
+          (!r.clientSourceId || canSeeClient(ctx, r.clientSourceId)),
+      );
+    const names = new Map(
+      ctx.db
+        .select()
+        .from(clients)
+        .all()
+        .map((c) => [
+          c.sourceId,
+          c.organization || [c.firstName, c.lastName].filter(Boolean).join(" ") || c.email || "",
+        ]),
+    );
+    const signers = ctx.db.select().from(agreementSigners).all();
+    return {
+      ok: true as const,
+      data: rows.map((r) => {
+        const own = signers.filter((s) => s.agreementSourceId === r.sourceId);
+        return {
+          sourceId: r.sourceId,
+          agreementNumber: r.agreementNumber,
+          title: r.title,
+          status: r.status,
+          clientSourceId: r.clientSourceId,
+          clientName: r.clientSourceId ? (names.get(r.clientSourceId) ?? null) : null,
+          signersTotal: own.length,
+          signersSigned: own.filter((s) => s.status === "signed").length,
+          sentAt: r.sentAt,
+          completedAt: r.completedAt,
+          expiresOn: r.expiresOn,
+          createdAt: r.createdAt,
+          projectSourceId: r.projectSourceId,
+          estimateSourceId: r.estimateSourceId,
+          recurringProfileSourceId: r.recurringProfileSourceId,
+          invoiceSourceId: r.invoiceSourceId,
+          onSignedSendInvoice: r.onSignedSendInvoice,
+          onSignedActivateRecurring: r.onSignedActivateRecurring,
+        };
+      }),
+    };
+  },
+});
+
+/**
+ * Images in the text are shown to every signer through their link, so a member can only show
+ * files they could open themselves (as with proposal images).
+ */
+function assertImagesReadable(ctx: OpContext, bodyHtml: unknown) {
+  for (const id of richTextFileIds(bodyHtml)) assertFileAllowed(ctx, id, "read");
+}
+
+export const GetInput = z.object({ sourceId: Id });
+
+/** GET /api/agreements/:id */
+export const get = defineOp({
+  access: "session",
+  input: GetInput,
+  run: async (ctx, { sourceId }) => ({
+    ok: true as const,
+    data: await detail(ctx, visible(ctx, sourceId)),
+  }),
+});
+
+/** POST /api/agreements: a new draft (optionally from a template). */
+export const create = defineOp({
+  access: "session",
+  input: AgreementBody,
+  run: async (ctx, body) => {
+    const data = input(body);
+    assertImagesReadable(ctx, data.bodyHtml);
+    if (typeof data.clientSourceId === "string" && !canSeeClient(ctx, data.clientSourceId))
+      throw new OpError(404, "Client not found");
+    const row = await run(() => createAgreement(ctx.db, data, actor(ctx)));
+    ctx.services.recordEvent("agreements.create", "agreements", {
+      userSourceId: actor(ctx).userSourceId,
+      sourceId: row.sourceId,
+      agreementNumber: row.agreementNumber,
+    });
+    ctx.setStatus(201);
+    return { ok: true as const, data: await detail(ctx, row) };
+  },
+});
+
+export const UpdateInput = z.object({ sourceId: Id, body: AgreementBody });
+
+/** PUT /api/agreements/:id: changes a draft. */
+export const update = defineOp({
+  access: "session",
+  input: UpdateInput,
+  run: async (ctx, { sourceId, body }) => {
+    visible(ctx, sourceId);
+    const data = input(body);
+    assertImagesReadable(ctx, data.bodyHtml);
+    if (typeof data.clientSourceId === "string" && !canSeeClient(ctx, data.clientSourceId))
+      throw new OpError(404, "Client not found");
+    const row = await run(() => updateAgreement(ctx.db, sourceId, data));
+    ctx.services.recordEvent("agreements.update", "agreements", {
+      userSourceId: actor(ctx).userSourceId,
+      sourceId,
+      fields: Object.keys(data),
+    });
+    return { ok: true as const, data: await detail(ctx, row) };
+  },
+});
+
+/** DELETE /api/agreements/:id: a draft, or one that's over. */
+export const remove = defineOp({
+  access: "session",
+  input: GetInput,
+  run: async (ctx, { sourceId }) => {
+    visible(ctx, sourceId);
+    await run(() => deleteAgreement(ctx, sourceId));
+    ctx.services.recordEvent("agreements.delete", "agreements", {
+      userSourceId: actor(ctx).userSourceId,
+      sourceId,
+    });
+    return { ok: true as const };
+  },
+});
+
+/** POST /api/agreements/:id/send */
+export const send = defineOp({
+  access: "session",
+  input: GetInput,
+  run: async (ctx, { sourceId }) => {
+    visible(ctx, sourceId);
+    const result = await run(() => sendAgreement(deps(ctx), sourceId, actor(ctx)));
+    return {
+      ok: true as const,
+      data: await detail(ctx, result.agreement),
+      emailed: result.emailed,
+      delivered: result.delivered,
+    };
+  },
+});
+
+export const RemindInput = z.object({
+  sourceId: Id,
+  signerSourceId: z.string().max(200).optional(),
+});
+
+/** POST /api/agreements/:id/remind { signerSourceId? }: emails the signers whose turn it is. */
+export const remind = defineOp({
+  access: "session",
+  input: RemindInput,
+  run: async (ctx, { sourceId, signerSourceId }) => {
+    visible(ctx, sourceId);
+    const result = await run(() =>
+      remindSigners(deps(ctx), sourceId, actor(ctx), { signerSourceId: signerSourceId ?? null }),
+    );
+    return { ok: true as const, ...result };
+  },
+});
+
+export const VoidInput = z.object({ sourceId: Id, reason: z.string().max(500).optional() });
+
+/** POST /api/agreements/:id/void { reason? } */
+export const voidOp = defineOp({
+  access: "session",
+  input: VoidInput,
+  run: async (ctx, { sourceId, reason }) => {
+    visible(ctx, sourceId);
+    const row = await run(() => voidAgreement(deps(ctx), sourceId, actor(ctx), reason ?? null));
+    return { ok: true as const, data: await detail(ctx, row) };
+  },
+});
+
+export const SignBody = z.object({
+  signature: z.unknown(),
+  consent: z.unknown().optional(),
+  contentHash: z.unknown().optional(),
+});
+export const CountersignInput = SignBody.extend({ sourceId: Id });
+
+/** POST /api/agreements/:id/countersign (owners and admins): signs for the business. */
+export const countersignOp = defineOp({
+  access: "session",
+  input: CountersignInput,
+  run: async (ctx, { sourceId, ...body }) => {
+    visible(ctx, sourceId);
+    const row = await run(() => countersign(deps(ctx), sourceId, actor(ctx), body, req(ctx)));
+    return { ok: true as const, data: await detail(ctx, row) };
+  },
+});
+
+/** POST /api/agreements/:id/duplicate: a new draft with the same text, links and signers. */
+export const duplicate = defineOp({
+  access: "session",
+  input: GetInput,
+  run: async (ctx, { sourceId }) => {
+    visible(ctx, sourceId);
+    const row = await run(() => duplicateAgreement(ctx.db, sourceId, actor(ctx)));
+    ctx.setStatus(201);
+    return { ok: true as const, data: await detail(ctx, row) };
+  },
+});
+
+/** GET /api/agreements/:id/pdf: the signed PDF once completed (checked), else the PDF so far. */
+export const pdf = defineOp({
+  access: "session",
+  input: GetInput,
+  run: async (ctx, { sourceId }): Promise<BinaryResult> => {
+    const row = visible(ctx, sourceId);
+    const signed = row.status === "completed";
+    const bytes = await run(() =>
+      signed ? signedPdf(deps(ctx), row) : renderAgreementPdf(deps(ctx), row),
+    );
+    return { bytes, filename: pdfFilename(row, signed), mediaType: "application/pdf" };
+  },
+});
+
+export const SuggestInput = z.object({ clientSourceId: Id });
+
+/** GET /api/agreements/signers?clientSourceId=: the client's email and contacts as signers. */
+export const signers = defineOp({
+  access: "session",
+  input: SuggestInput,
+  run: (ctx, { clientSourceId }) => {
+    if (!canSeeClient(ctx, clientSourceId)) throw new OpError(404, "Client not found");
+    return { ok: true as const, data: suggestedSigners(ctx.db, clientSourceId) };
+  },
+});
+
+// Templates
+
+/** GET /api/agreements/templates */
+export const templates = defineOp({
+  access: "session",
+  run: (ctx) => ({ ok: true as const, data: listTemplates(ctx.db) }),
+});
+
+export const TemplateBody = z.object({
+  name: z.unknown().optional(),
+  title: z.unknown().optional(),
+  bodyHtml: z.unknown().optional(),
+});
+export const TemplateInput = z.object({
+  sourceId: z.string().max(200).optional(),
+  body: TemplateBody,
+});
+
+/** POST /api/agreements/templates, PUT /api/agreements/templates/:id */
+export const saveTemplateOp = defineOp({
+  access: "session",
+  input: TemplateInput,
+  run: async (ctx, { sourceId, body }) => {
+    assertImagesReadable(ctx, body.bodyHtml);
+    const row = await run(() => saveTemplate(ctx.db, sourceId ?? null, body, actor(ctx)));
+    ctx.services.recordEvent(
+      sourceId ? "agreement_templates.update" : "agreement_templates.create",
+      "agreements",
+      { userSourceId: actor(ctx).userSourceId, sourceId: row.sourceId, name: row.name },
+    );
+    if (!sourceId) ctx.setStatus(201);
+    return { ok: true as const, data: row };
+  },
+});
+
+/** DELETE /api/agreements/templates/:id */
+export const deleteTemplateOp = defineOp({
+  access: "session",
+  input: GetInput,
+  run: (ctx, { sourceId }) => {
+    const res = deleteTemplate(ctx.db, sourceId);
+    if (!(res.changes ?? res.rowsAffected ?? 1)) throw new OpError(404, "Template not found");
+    ctx.services.recordEvent("agreement_templates.delete", "agreements", {
+      userSourceId: actor(ctx).userSourceId,
+      sourceId,
+    });
+    return { ok: true as const };
+  },
+});
+
+// ---------------------------------------------------------------------------
+// The signing page (public, by each signer's link)
+// ---------------------------------------------------------------------------
+
+const Token = z.string().min(1).max(200);
+export const TokenInput = z.object({ token: Token });
+
+/** GET /api/public/agreements/:token */
+export const publicGet = defineOp({
+  access: "public",
+  input: TokenInput,
+  run: async (ctx, { token }) => {
+    publicRateLimit(ctx, "agreement", 60);
+    return { ok: true as const, data: await run(() => publicAgreement(deps(ctx), token)) };
+  },
+});
+
+/** POST /api/public/agreements/:token/viewed: the signer opened it (in the audit trail once). */
+export const publicViewed = defineOp({
+  access: "public",
+  input: TokenInput,
+  run: async (ctx, { token }) => {
+    publicRateLimit(ctx, "agreement-viewed", 30);
+    // A signed-in team member opening a signer's link isn't the signer viewing it (#762).
+    if (!ctx.session) await run(() => markViewed(deps(ctx), token, req(ctx)));
+    return { ok: true as const };
+  },
+});
+
+export const PublicSignInput = SignBody.extend({ token: Token });
+
+/** POST /api/public/agreements/:token/sign { signature, consent: true, contentHash } */
+export const publicSign = defineOp({
+  access: "public",
+  input: PublicSignInput,
+  run: async (ctx, { token, ...body }) => {
+    publicRateLimit(ctx, "agreement-sign", 10);
+    const result = await run(() => signAsSigner(deps(ctx), token, body, req(ctx)));
+    return { ok: true as const, data: result };
+  },
+});
+
+export const PublicDeclineInput = z.object({ token: Token, reason: z.unknown().optional() });
+
+/** POST /api/public/agreements/:token/decline { reason? } */
+export const publicDecline = defineOp({
+  access: "public",
+  input: PublicDeclineInput,
+  run: async (ctx, { token, reason }) => {
+    publicRateLimit(ctx, "agreement-sign", 10);
+    await run(() => declineAsSigner(deps(ctx), token, reason, req(ctx)));
+    return { ok: true as const };
+  },
+});
+
+export const PublicImageInput = z.object({ token: Token, fileSourceId: Id });
+
+/**
+ * GET /api/public/agreements/:token/images/:fileSourceId: an image the agreement's text shows
+ * (#409). Only reachable with a signer's link, and only for files the sent text refers to.
+ */
+export const publicImage = defineOp({
+  access: "public",
+  input: PublicImageInput,
+  run: async (ctx, { token, fileSourceId }): Promise<BinaryResult> => {
+    publicRateLimit(ctx, "attachment", 120);
+    const { row } = await run(() => signerForToken(deps(ctx), token));
+    const found = await readAgreementImage(ctx.db, ctx.storage, row.contentHtml, fileSourceId);
+    if (!found) throw new OpError(404, "Image not found");
+    return found;
+  },
+});
+
+/** GET /api/public/agreements/:token/pdf: the signed PDF once completed (checked), else the text. */
+export const publicPdf = defineOp({
+  access: "public",
+  input: TokenInput,
+  run: async (ctx, { token }): Promise<BinaryResult> => {
+    publicRateLimit(ctx, "pdf", 30);
+    const { row } = await run(() => signerForToken(deps(ctx), token));
+    const signed = row.status === "completed";
+    const bytes = await run(() =>
+      signed ? signedPdf(deps(ctx), row) : renderAgreementPdf(deps(ctx), row),
+    );
+    return { bytes, filename: pdfFilename(row, signed), mediaType: "application/pdf" };
+  },
+});
+
+export const agreementOps = {
+  "agreements.list": list,
+  "agreements.get": get,
+  "agreements.create": create,
+  "agreements.update": update,
+  "agreements.delete": remove,
+  "agreements.send": send,
+  "agreements.remind": remind,
+  "agreements.void": voidOp,
+  "agreements.countersign": countersignOp,
+  "agreements.duplicate": duplicate,
+  "agreements.pdf": pdf,
+  "agreements.signers": signers,
+  "agreements.templates": templates,
+  "agreements.saveTemplate": saveTemplateOp,
+  "agreements.deleteTemplate": deleteTemplateOp,
+  "public.agreement": publicGet,
+  "public.agreementViewed": publicViewed,
+  "public.agreementSign": publicSign,
+  "public.agreementDecline": publicDecline,
+  "public.agreementPdf": publicPdf,
+  "public.agreementImage": publicImage,
+};

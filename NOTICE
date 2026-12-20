@@ -1,0 +1,38 @@
+Freshbos
+Copyright (c) 2026 Freshbos contributors. MIT License (see LICENSE).
+
+This product bundles the following third-party fonts, which the PDF writer
+(src/server/services/pdf-font.ts) embeds, as subsets, in the PDFs it creates.
+All are licensed under the SIL Open Font License, Version 1.1. Fonts embedded
+in a document don't place any license on the document itself.
+
+Noto Sans (Regular and Bold)
+  Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+  License: src/server/services/pdf-fonts/OFL.txt
+  Bundled as src/server/services/pdf-fonts/noto-sans.ts, cut down to Latin,
+  Greek, Cyrillic, punctuation and currency signs.
+
+Noto Sans JP, Noto Sans SC, Noto Sans KR (Regular)
+  Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
+  'Source' (https://github.com/notofonts/noto-cjk).
+  License: public/pdf-fonts/OFL.txt
+  Shipped as static assets in public/pdf-fonts (not in the Worker bundle), cut
+  down to Japanese (Windows-932), the GB 2312 hanzi the Japanese font lacks, and
+  the KS X 1001 Hangul syllables. Built by scripts/build-pdf-cjk-fonts.py.
+
+Noto Emoji (Regular)
+  Copyright 2013 Google LLC (https://github.com/googlefonts/noto-emoji).
+  License: public/pdf-fonts/OFL.txt
+  Shipped as a static asset in public/pdf-fonts (not in the Worker bundle), cut
+  down to single-code-point emoji. Built by scripts/build-pdf-emoji-font.py.
+
+Freshbos PDF Sans, Freshbos PDF Serif, Freshbos PDF Mono (Regular and Bold)
+  Modified Versions of Liberation Sans, Liberation Serif and Liberation Mono 2.1.5
+  (https://github.com/liberationfonts/liberation-fonts).
+  Digitized data copyright (c) 2010 Google Corporation, with Reserved Font
+  Arimo, Tinos and Cousine. Copyright (c) 2012 Red Hat, Inc., with Reserved
+  Font Name Liberation.
+  License: src/server/services/pdf-fonts/OFL-Liberation.txt
+  Bundled as src/server/services/pdf-fonts/standard-fonts.ts, cut down to the
+  WinAnsiEncoding characters, unhinted, and renamed as the Reserved Font Names
+  require. Built by scripts/build-pdf-fonts.py.
